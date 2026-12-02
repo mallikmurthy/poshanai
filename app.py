@@ -1,264 +1,394 @@
+from datetime import datetime
 import os
-import json
-import base64
-import urllib.parse
-from http.server import HTTPServer, BaseHTTPRequestHandler
+import sqlite3
+import time
+import winsound  # Laptop speaker buzzer alerts for deficits
+from flask import Flask, jsonify, render_template, request
+from flask_cors import CORS
+from werkzeug.utils import secure_filename
 
-class NutritionException(Exception):
-    """Custom exception raised for nutrition calculation errors."""
-    pass
+app = Flask(__name__)
+CORS(app)
+
+# ==========================================
+# CONFIGURATION
+# ==========================================
+CAPTURE_DIR = os.path.join("static", "captures")
+os.makedirs(CAPTURE_DIR, exist_ok=True)
+DB_FILE = "meal_system.db"
+
+# Standard nutritional database values per 100g (fallback if custom menu lookup misses)
+NUTRITION_DATABASE = {
+    "ragi_mudde": {"calories": 115, "protein": 3.6, "carbs": 25.0, "fat": 1.2},
+    "soya_chunks": {"calories": 345, "protein": 52.0, "carbs": 33.0, "fat": 0.5},
+    "rice_dal": {"calories": 130, "protein": 3.5, "carbs": 24.0, "fat": 2.0},
+    "khichdi": {"calories": 120, "protein": 4.0, "carbs": 22.0, "fat": 2.5},
+    "sambar_rice": {"calories": 135, "protein": 3.8, "carbs": 25.0, "fat": 2.2}
+}
 
 
-class Person:
-    """Base class demonstrating OOP Inheritance (Module 4 & 5)"""
-    def __init__(self, name: str, role: str):
-        self.name = name
-        self.role = role
+# ==========================================
+# DATABASE SETUP & HELPERS
+# ==========================================
+def get_db():
+  conn = sqlite3.connect(DB_FILE)
+  conn.row_factory = sqlite3.Row
+  return conn
 
-    def get_info(self) -> dict:
-        return {"name": self.name, "role": self.role}
+
+def init_db():
+  conn = get_db()
+  c = conn.cursor()
+  c.execute(
+      """CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        role TEXT,
+        name TEXT,
+        password TEXT
+    )"""
+  )
+  c.execute(
+      """CREATE TABLE IF NOT EXISTS students (
+        rfid TEXT PRIMARY KEY,
+        name TEXT,
+        age INTEGER,
+        height_cm REAL,
+        weight_kg REAL,
+        last_measured_month TEXT,
+        required_calories INTEGER,
+        required_grams INTEGER
+    )"""
+  )
+  c.execute(
+      """CREATE TABLE IF NOT EXISTS daily_menus (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        date TEXT,
+        food_name TEXT,
+        total_quantity_grams REAL,
+        calories_per_100g REAL,
+        protein_per_100g REAL,
+        image_path TEXT
+    )"""
+  )
+  c.execute(
+      """CREATE TABLE IF NOT EXISTS meal_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        rfid TEXT,
+        student_name TEXT,
+        date TEXT,
+        scan_timestamp TEXT,
+        food_name TEXT,
+        served_grams REAL,
+        estimated_calories REAL,
+        estimated_protein REAL,
+        status TEXT
+    )"""
+  )
+  c.execute(
+      """CREATE TABLE IF NOT EXISTS alerts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        rfid TEXT,
+        student_name TEXT,
+        reason TEXT,
+        timestamp TEXT
+    )"""
+  )
+
+  c.execute(
+      "INSERT OR IGNORE INTO users VALUES ('T01', 'teacher', 'School Teacher"
+      " (Class 1-8)', '123')"
+  )
+  c.execute(
+      "INSERT OR IGNORE INTO users VALUES ('OFF01', 'officer', 'District"
+      " Mid-Day Meal Officer', '123')"
+  )
+  conn.commit()
+  conn.close()
 
 
-class Child(Person):
-    """Child entity inheriting from Person"""
-    def __init__(self, child_id: str, name: str, age_months: int, weight_kg: float, height_cm: float):
-        super().__init__(name, role="CHILD")
-        self.child_id = child_id
-        self.age_months = int(age_months)
-        self.weight_kg = float(weight_kg)
-        self.height_cm = float(height_cm)
-        self.is_present = True
-        self.bmi, self.nutrition_status, self.target_cal, self.target_prot = self.calculate_nutritional_targets()
+def calculate_targets(age, height_cm, weight_kg):
+  bmr = 22.7 * float(weight_kg) + 495
+  daily_cals = bmr * 1.45
+  meal_cals = round(daily_cals * 0.35)
+  required_grams = round(meal_cals / 1.8)
+  return meal_cals, required_grams
 
-    def calculate_nutritional_targets(self):
-        """Module 1 & 2: Math operators, conditionals & WHO/ICMR logic"""
-        height_m = self.height_cm / 100.0
-        if height_m <= 0:
-            raise NutritionException("Height must be greater than zero.")
-        
-        bmi = round(self.weight_kg / (height_m ** 2), 2)
 
-        # WHO Pediatric Growth Proxy & ICMR RDA targets
-        if bmi < 13.0:
-            status = "SAM (Severe Acute Malnutrition)"
-            target_cal = 750.0
-            target_prot = 22.0
-        elif 13.0 <= bmi < 14.2:
-            status = "MAM (Moderate Acute Malnutrition)"
-            target_cal = 620.0
-            target_prot = 17.0
-        else:
-            status = "Normal"
-            target_cal = 500.0
-            target_prot = 13.0
+def record_served_meal(rfid, served_grams):
+  conn = get_db()
+  now = datetime.now()
+  today_str = now.strftime("%Y-%m-%d")
+  timestamp_str = now.strftime("%Y-%m-%d %H:%M:%S")
 
-        return bmi, status, target_cal, target_prot
+  # 1. Fetch student info & calorie requirement
+  student = conn.execute(
+      "SELECT * FROM students WHERE TRIM(UPPER(rfid))=?", (rfid.upper(),)
+  ).fetchone()
+  student_name = student["name"] if student else f"Unknown ({rfid})"
+  target_meal_calories = student["required_calories"] if student and student["required_calories"] else 400
 
-    def to_dict(self):
-        return {
-            "child_id": self.child_id,
-            "name": self.name,
-            "age_months": self.age_months,
-            "weight_kg": self.weight_kg,
-            "height_cm": self.height_cm,
-            "is_present": self.is_present,
-            "bmi": self.bmi,
-            "status": self.nutrition_status,
-            "target_cal": self.target_cal,
-            "target_prot": self.target_prot
-        }
+  # 2. Fetch today's menu uploaded by the teacher to get exact nutritional profile
+  menu = conn.execute(
+      "SELECT * FROM daily_menus WHERE date=? ORDER BY id DESC LIMIT 1",
+      (today_str,),
+  ).fetchone()
 
-DATA_FILE = "anganwadi_data.json"
+  if menu:
+    food_name = menu["food_name"]
+    cal_per_100 = menu["calories_per_100g"]
+    prot_per_100 = menu["protein_per_100g"]
+  else:
+    food_name = "Standard School Meal"
+    cal_per_100 = 130.0
+    prot_per_100 = 3.5
 
-def load_database():
-    """Reads database using Python file operations (Module 3)"""
-    default_data = {
-        "children": [
-            {"child_id": "C101", "name": "Aarav Kumar", "age_months": 48, "weight_kg": 11.2, "height_cm": 96.0, "is_present": True, "bmi": 12.15, "status": "SAM (Severe Acute Malnutrition)", "target_cal": 750.0, "target_prot": 22.0},
-            {"child_id": "C102", "name": "Priya Sharma", "age_months": 42, "weight_kg": 13.5, "height_cm": 95.0, "is_present": True, "bmi": 14.96, "status": "Normal", "target_cal": 500.0, "target_prot": 13.0},
-            {"child_id": "C103", "name": "Rohan Gowda", "age_months": 52, "weight_kg": 13.0, "height_cm": 98.0, "is_present": False, "bmi": 13.54, "status": "MAM (Moderate Acute Malnutrition)", "target_cal": 620.0, "target_prot": 17.0}
-        ],
-        "evaluations": []
-    }
-    if not os.path.exists(DATA_FILE):
-        with open(DATA_FILE, "w") as f:
-            json.dump(default_data, f, indent=2)
-        return default_data
+  # 3. Calculate nutrients based on served weight
+  multiplier = served_grams / 100.0
+  est_calories = round(cal_per_100 * multiplier, 2)
+  est_protein = round(prot_per_100 * multiplier, 2)
 
+  # 4. Check for Calorie Deficit at Station 1
+  is_deficit = est_calories < (target_meal_calories * 0.7)
+  status_text = "SERVED (DEFICIT WARNING)" if is_deficit else "SERVED (SUFFICIENT)"
+
+  # 5. Save to meal logs
+  conn.execute(
+      """INSERT INTO meal_logs
+         (rfid, student_name, date, scan_timestamp, food_name, served_grams, estimated_calories, estimated_protein, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+      (
+          rfid,
+          student_name,
+          today_str,
+          timestamp_str,
+          food_name,
+          served_grams,
+          est_calories,
+          est_protein,
+          status_text,
+      ),
+  )
+
+  # 6. If portion served is too small, log an alert and beep
+  if is_deficit:
+    reason = (
+        f"Station 1 Deficit Warning: Served portion of {served_grams}g ({est_calories} kcal) "
+        f"is below 70% of student's requirement ({target_meal_calories} kcal)."
+    )
+    conn.execute(
+        "INSERT INTO alerts (rfid, student_name, reason, timestamp) VALUES (?, ?, ?, ?)",
+        (rfid, student_name, reason, timestamp_str),
+    )
     try:
-        with open(DATA_FILE, "r") as f:
-            return json.load(f)
-    except Exception:
-        return default_data
+      winsound.Beep(2500, 800)
+    except Exception as e:
+      print(f"[AUDIO WARNING ERROR] {e}")
 
-def save_database(data):
-    """Writes updated data into JSON file (Module 3)"""
-    with open(DATA_FILE, "w") as f:
-        json.dump(data, f, indent=2)
+  conn.commit()
+  conn.close()
+  print(
+      f"[STATION 1 SERVED] {student_name} received {served_grams}g of {food_name}"
+      f" ({est_calories} kcal / Target: {target_meal_calories} kcal) -> {status_text}"
+  )
+  return timestamp_str, est_calories, is_deficit
 
 
-def analyze_food_image_with_ai(image_b64: str, mime_type: str = "image/jpeg") -> dict:#scanner
-  
-    api_key = os.getenv("GEMINI_API_KEY")
-    if api_key:
-        try:
-            from google import genai
-            from google.genai import types
+# ==========================================
+# WEB & API ROUTES
+# ==========================================
+@app.route("/")
+def index():
+  return render_template("index.html")
 
-            client = genai.Client(api_key=api_key)
-            prompt = """
-            You are a certified pediatric clinical nutritionist for Anganwadi meals.
-            Analyze this meal plate photo carefully:
-            1. Identify every food item (e.g., Rice, Dal, Sambar, Boiled Egg, Khichdi, Veg Curry).
-            2. Estimate the portion size (in grams) based on standard Indian Anganwadi steel plates.
-            3. Calculate estimated total Calories (kcal) and total Protein (grams).
-            
-            Return ONLY a valid JSON object formatted as:
-            {
-              "detected_items": ["item1 (approx grams)", "item2 (approx grams)"],
-              "total_calories": <number>,
-              "total_protein": <number>,
-              "confidence": "<high|medium|low>"
-            }
-            """
-            image_raw = base64.b64decode(image_b64)
-            response = client.models.generate_content(
-                model='gemini-2.5-flash',
-                contents=[
-                    types.Part.from_bytes(data=image_raw, mime_type=mime_type),
-                    prompt
-                ],
-                config=types.GenerateContentConfig(response_mime_type="application/json")
-            )
-            return json.loads(response.text)
-        except Exception as e:
-            print(f"[AI Vision Warning] Gemini scan failed, falling back to local engine: {e}")
 
-    return {
-        "detected_items": ["Boiled Rice (150g)", "Yellow Toor Dal (100ml)", "Boiled Egg (1 pc)"],
-        "total_calories": 480.0,
-        "total_protein": 14.5,
-        "confidence": "medium (offline-fallback)"
-    }
+@app.route("/api/login", methods=["POST"])
+def login():
+  data = request.get_json(silent=True) or {}
+  user_id = str(data.get("id", "")).strip().upper()
+  password = str(data.get("password", "")).strip()
+  role = str(data.get("role", "")).strip().lower()
 
-class AnganwadiRequestHandler(BaseHTTPRequestHandler):
+  conn = get_db()
+  user = conn.execute(
+      "SELECT id, role, name FROM users WHERE UPPER(id)=? AND password=? AND"
+      " LOWER(role)=?",
+      (user_id, password, role),
+  ).fetchone()
+  conn.close()
 
-    def _send_json(self, data, status=200):
-        self.send_response(status)
-        self.send_header('Content-Type', 'application/json')
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
-        self.end_headers()
-        self.wfile.write(json.dumps(data).encode('utf-8'))
+  if user:
+    return jsonify({"success": True, "user": dict(user)})
+  return (
+      jsonify({
+          "success": False,
+          "message": f"Invalid ID or Password for {role.upper()}",
+      }),
+      401,
+  )
 
-    def do_OPTIONS(self):
-        self.send_response(200)
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
-        self.end_headers()
 
-    def do_GET(self):
-        if self.path == "/" or self.path == "/index.html":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(HTML_UI.encode("utf-8"))
-        elif self.path == "/api/data":
-            db = load_database()
-            self._send_json(db)
-        else:
-            self.send_error(404, "Endpoint Not Found")
+@app.route("/api/dashboard", methods=["GET"])
+def dashboard_data():
+  conn = get_db()
+  students = [
+      dict(r)
+      for r in conn.execute("SELECT * FROM students ORDER BY name").fetchall()
+  ]
+  menus = [
+      dict(r)
+      for r in conn.execute(
+          "SELECT * FROM daily_menus ORDER BY id DESC LIMIT 20"
+      ).fetchall()
+  ]
+  logs = [
+      dict(r)
+      for r in conn.execute(
+          "SELECT * FROM meal_logs ORDER BY id DESC LIMIT 50"
+      ).fetchall()
+  ]
+  alerts = [
+      dict(r)
+      for r in conn.execute(
+          "SELECT * FROM alerts ORDER BY id DESC LIMIT 30"
+      ).fetchall()
+  ]
+  conn.close()
+  return jsonify({
+      "students": students,
+      "dailyMenus": menus,
+      "mealLogs": logs,
+      "alerts": alerts,
+  })
 
-    def do_POST(self):
-        content_length = int(self.headers.get('Content-Length', 0))
-        post_data = self.rfile.read(content_length).decode('utf-8')
-        
-        try:
-            req = json.loads(post_data)
-        except Exception:
-            return self._send_json({"error": "Invalid JSON"}, 400)
 
-        db = load_database()
+@app.route("/api/students", methods=["POST"])
+def save_student():
+  data = request.get_json(silent=True) or {}
+  rfid = str(data.get("rfid", "")).strip().upper()
+  name = str(data.get("name", "")).strip()
+  try:
+    age = int(data.get("age", 0))
+    height_cm = float(data.get("heightCm", 0))
+    weight_kg = float(data.get("weightKg", 0))
+  except ValueError:
+    age, height_cm, weight_kg = 0, 0.0, 0.0
 
-        if self.path == "/api/add-child":
-            try:
-                new_child = Child(
-                    child_id=f"C{len(db['children']) + 101}",
-                    name=req["name"],
-                    age_months=int(req["age_months"]),
-                    weight_kg=float(req["weight_kg"]),
-                    height_cm=float(req["height_cm"])
-                )
-                db["children"].append(new_child.to_dict())
-                save_database(db)
-                return self._send_json({"status": "success", "child": new_child.to_dict()})
-            except Exception as e:
-                return self._send_json({"error": str(e)}, 400)
+  meal_cals, required_grams = calculate_targets(age, height_cm, weight_kg)
+  measured_month = datetime.now().strftime("%Y-%m")
 
-      
-        elif self.path == "/api/mark-attendance":
-            child_id = req.get("child_id")
-            status = req.get("is_present", True)
-            for ch in db["children"]:
-                if ch["child_id"] == child_id:
-                    ch["is_present"] = status
-                    break
-            save_database(db)
-            return self._send_json({"status": "success", "children": db["children"]})
+  conn = get_db()
+  conn.execute(
+      """INSERT OR REPLACE INTO students 
+         (rfid, name, age, height_cm, weight_kg, last_measured_month, required_calories, required_grams)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+      (
+          rfid,
+          name,
+          age,
+          height_cm,
+          weight_kg,
+          measured_month,
+          meal_cals,
+          required_grams,
+      ),
+  )
+  conn.commit()
+  conn.close()
 
-        elif self.path == "/api/scan-meal":
-            child_id = req.get("child_id")
-            img_b64 = req.get("image_base64", "")
-            mime_type = req.get("mime_type", "image/jpeg")
+  return (
+      jsonify({
+          "success": True,
+          "message": "Student registered successfully!",
+          "required_calories": meal_cals,
+          "required_grams": required_grams,
+      }),
+      200,
+  )
 
-  
-            child_data = next((c for c in db["children"] if c["child_id"] == child_id), None)
-            if not child_data:
-                return self._send_json({"error": "Child not found"}, 404)
 
-           
-            scan_result = analyze_food_image_with_ai(img_b64, mime_type)
-            
-            cal_actual = float(scan_result.get("total_calories", 0))
-            prot_actual = float(scan_result.get("total_protein", 0))
-            
-            cal_target = child_data["target_cal"]
-            prot_target = child_data["target_prot"]
+@app.route("/api/teacher/upload_menu", methods=["POST"])
+def upload_menu():
+  food_name = request.form.get("food_name", "").strip()
+  try:
+    total_grams = float(request.form.get("total_quantity_grams", 0))
+  except ValueError:
+    total_grams = 0.0
 
-           
-            cal_pass = cal_actual >= (cal_target * 0.85)
-            prot_pass = prot_actual >= (prot_target * 0.85)
+  image_relative_path = None
+  if "photo" in request.files:
+    file = request.files["photo"]
+    if file and file.filename != "":
+      filename = secure_filename(
+          f"menu_{int(time.time())}_{file.filename}"
+      )
+      image_absolute_path = os.path.join(CAPTURE_DIR, filename)
+      file.save(image_absolute_path)
+      image_relative_path = f"/static/captures/{filename}"
 
-            if cal_pass and prot_pass:
-                decision = "APPROVED (Satisfying)"
-                action = "Meal fulfills the daily supplementary threshold for this child's growth tier."
-            else:
-                decision = "FLAGGED (Nutrient Deficit)"
-                gaps = []
-                if not cal_pass:
-                    gaps.append(f"{round(cal_target - cal_actual, 1)} kcal deficit")
-                if not prot_pass:
-                    gaps.append(f"{round(prot_target - prot_actual, 1)}g protein deficit")
-                action = f"Add 1 boiled egg or 20g roasted groundnuts to resolve: {', '.join(gaps)}."
+  key = food_name.lower().replace(" ", "_")
+  item_info = NUTRITION_DATABASE.get(key, {"calories": 130, "protein": 3.5})
 
-            eval_entry = {
-                "child_id": child_id,
-                "child_name": child_data["name"],
-                "status_tier": child_data["status"],
-                "detected_items": scan_result.get("detected_items", []),
-                "actual_cal": cal_actual,
-                "actual_prot": prot_actual,
-                "target_cal": cal_target,
-                "target_prot": prot_target,
-                "decision": decision,
-                "action": action
-            }
+  today_str = datetime.now().strftime("%Y-%m-%d")
 
-            db["evaluations"].insert(0, eval_entry)
-            save_database(db)
-            return self._send_json({"status": "success", "result": eval_entry})
+  conn = get_db()
+  conn.execute(
+      """INSERT INTO daily_menus (date, food_name, total_quantity_grams, calories_per_100g, protein_per_100g, image_path)
+         VALUES (?, ?, ?, ?, ?, ?)""",
+      (
+          today_str,
+          food_name,
+          total_grams,
+          item_info["calories"],
+          item_info["protein"],
+          image_relative_path,
+      ),
+  )
+  conn.commit()
+  conn.close()
 
-        self.send_error(404, "Endpoint not found")
+  return jsonify({
+      "success": True,
+      "message": "Daily menu and photo uploaded successfully!",
+      "food_name": food_name,
+      "calories_per_100g": item_info["calories"],
+      "protein_per_100g": item_info["protein"],
+  })
 
+
+@app.route("/serve", methods=["POST"])
+def serve_food():
+  data = request.get_json(silent=True) or {}
+  uid = str(data.get("uid", "")).strip().upper()
+  served_weight = float(data.get("served_weight", 0.0))
+
+  conn = get_db()
+  student = conn.execute(
+      "SELECT * FROM students WHERE TRIM(UPPER(rfid))=?", (uid,)
+  ).fetchone()
+  conn.close()
+  student_name = student["name"] if student else "Student"
+
+  scan_time, est_cals, is_deficit = record_served_meal(uid, served_weight)
+
+  return (
+      jsonify({
+          "status": "success",
+          "name": student_name,
+          "served_weight": served_weight,
+          "estimated_calories": est_cals,
+          "is_deficit": is_deficit,
+          "scan_timestamp": scan_time,
+      }),
+      200,
+  )
+
+
+if __name__ == "__main__":
+  init_db()
+
+  print("====================================================")
+  print("Station 1 Server running! Open: http://127.0.0.1:5000")
+  print("Teacher Login -> ID: T01   | Password: 123")
+  print("Officer Login -> ID: OFF01 | Password: 123")
+  print("====================================================")
+  app.run(host="0.0.0.0", port=5000, debug=False)
